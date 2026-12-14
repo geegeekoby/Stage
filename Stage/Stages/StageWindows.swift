@@ -2,6 +2,11 @@ import UIKit
 
 final class HostMainWindow: STHostWindow {}
 
+/// Lets the bottom-right pull start without iOS taking it as the home gesture first.
+final class StageNavigationController: UINavigationController {
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .bottom }
+}
+
 private weak var stageProbedResponder: UIResponder?
 
 extension UIResponder {
@@ -17,104 +22,282 @@ extension UIResponder {
     }
 }
 
-/// The bar above each stage: icon, name, minimise and close.
-final class StageShellWindow: STHostWindow {
-    var onMinimise: (() -> Void)?
-    var onClose: (() -> Void)?
-    var onFocus: (() -> Void)?
-
-    func configure(title: String, icon: UIImage?) {
-        let controller = ShellBarController()
-        controller.titleText = title
-        controller.icon = icon
-        controller.onMinimise = { [weak self] in self?.onMinimise?() }
-        controller.onClose = { [weak self] in self?.onClose?() }
-        controller.onFocus = { [weak self] in self?.onFocus?() }
-        rootViewController = controller
-        backgroundColor = .clear
-        layer.cornerRadius = StageLayout.cardRadius
-        layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-        layer.masksToBounds = true
+class ClearRootController: UIViewController {
+    override func loadView() {
+        view = UIView()
+        view.backgroundColor = .clear
     }
 }
 
-final class ShellBarController: UIViewController {
-    var titleText = ""
-    var icon: UIImage?
-    var onMinimise: (() -> Void)?
-    var onClose: (() -> Void)?
-    var onFocus: (() -> Void)?
+/// A small host window that hands its gestures to the stage manager.
+class GestureWindow: STHostWindow {
+    var onPan: ((UIPanGestureRecognizer) -> Void)?
+    var onTap: (() -> Void)?
+    var onHold: (() -> Void)?
+    let canvas = ClearRootController()
+
+    func setUpCanvas() {
+        rootViewController = canvas
+        backgroundColor = .clear
+    }
+
+    func addPan() {
+        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:))))
+    }
+
+    func addTapAndHold() {
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap)))
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(handleHold(_:)))
+        hold.minimumPressDuration = 0.45
+        addGestureRecognizer(hold)
+    }
+
+    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) { onPan?(recognizer) }
+    @objc private func handleTap() { onTap?() }
+    @objc private func handleHold(_ recognizer: UILongPressGestureRecognizer) {
+        if recognizer.state == .began { onHold?() }
+    }
+
+    func addPill(width: CGFloat, height: CGFloat, top: CGFloat?, color: UIColor) {
+        let pill = UIView()
+        pill.backgroundColor = color
+        pill.layer.cornerRadius = height / 2
+        pill.layer.borderColor = UIColor.black.withAlphaComponent(0.12).cgColor
+        pill.layer.borderWidth = 0.5
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        canvas.view.addSubview(pill)
+        var constraints = [
+            pill.centerXAnchor.constraint(equalTo: canvas.view.centerXAnchor),
+            pill.widthAnchor.constraint(equalToConstant: width),
+            pill.heightAnchor.constraint(equalToConstant: height),
+        ]
+        if let top = top {
+            constraints.append(pill.topAnchor.constraint(equalTo: canvas.view.topAnchor, constant: top))
+        } else {
+            constraints.append(pill.centerYAnchor.constraint(equalTo: canvas.view.centerYAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+    }
+}
+
+/// The grabber at the top of a card. It sits above the card's content, so a drag
+/// that starts on it belongs to the card.
+final class GrabberWindow: GestureWindow {
+    func configure() {
+        setUpCanvas()
+        addPan()
+        addPill(width: 40, height: 5, top: 8, color: UIColor.systemGray.withAlphaComponent(0.85))
+    }
+}
+
+/// The card's bottom-right corner grip.
+final class CornerHandleWindow: GestureWindow {
+    func configure() {
+        setUpCanvas()
+        addPan()
+        let arc = CAShapeLayer()
+        let radius: CGFloat = 16
+        let centre = CGPoint(x: 44 - 7 - radius, y: 44 - 7 - radius)
+        arc.path = UIBezierPath(arcCenter: centre, radius: radius, startAngle: 0, endAngle: .pi / 2, clockwise: true).cgPath
+        arc.strokeColor = Brand.accent.cgColor
+        arc.fillColor = UIColor.clear.cgColor
+        arc.lineWidth = 4
+        arc.lineCap = .round
+        canvas.view.layer.addSublayer(arc)
+    }
+}
+
+/// The resize bar between the top and bottom cards.
+final class DividerWindow: GestureWindow {
+    func configure() {
+        setUpCanvas()
+        addPan()
+        addPill(width: 48, height: 5, top: nil, color: UIColor.systemGray)
+    }
+}
+
+/// The glass tab on the right edge. Tap for the strip, hold for a new stage.
+final class EdgeTabWindow: GestureWindow {
+    func configure() {
+        setUpCanvas()
+        addTapAndHold()
+        let glass = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        glass.layer.cornerRadius = 3.5
+        glass.layer.borderWidth = 1
+        glass.layer.borderColor = Brand.accent.withAlphaComponent(0.8).cgColor
+        glass.clipsToBounds = true
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        canvas.view.addSubview(glass)
+        NSLayoutConstraint.activate([
+            glass.trailingAnchor.constraint(equalTo: canvas.view.trailingAnchor, constant: -3),
+            glass.centerYAnchor.constraint(equalTo: canvas.view.centerYAnchor),
+            glass.widthAnchor.constraint(equalToConstant: 7),
+            glass.heightAnchor.constraint(equalToConstant: 72),
+        ])
+    }
+}
+
+/// The card that lifts out of the corner and follows the finger.
+final class PeekWindow: GestureWindow {
+    func configure() {
+        setUpCanvas()
+        let card = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+        card.frame = canvas.view.bounds
+        card.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        card.layer.cornerRadius = StageLayout.peekCornerRadius
+        card.layer.cornerCurve = .continuous
+        card.layer.borderWidth = 1.5
+        card.layer.borderColor = Brand.accent.cgColor
+        card.clipsToBounds = true
+        canvas.view.addSubview(card)
+        let plus = UIImageView(image: UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 26, weight: .bold)))
+        plus.tintColor = Brand.accent
+        plus.translatesAutoresizingMaskIntoConstraints = false
+        card.contentView.addSubview(plus)
+        NSLayoutConstraint.activate([
+            plus.centerXAnchor.constraint(equalTo: card.contentView.centerXAnchor),
+            plus.centerYAnchor.constraint(equalTo: card.contentView.centerYAnchor),
+        ])
+    }
+}
+
+/// An empty stage shows the picker.
+final class PickerWindow: STHostWindow {
+    private(set) var controller: PickerViewController?
+
+    func configure(onPick: @escaping (PickerChoice) -> Void, onClose: @escaping () -> Void) {
+        let controller = PickerViewController()
+        controller.onPick = onPick
+        controller.onClose = onClose
+        self.controller = controller
+        rootViewController = controller
+        backgroundColor = .clear
+    }
+
+    func showError(_ message: String) {
+        controller?.showError(message)
+    }
+}
+
+struct StripItem {
+    var symbol: String?
+    var image: UIImage?
+    var label: String
+    var dimmed = false
+    var confirm: String? = nil
+    var tap: () -> Void
+    var hold: (() -> Void)? = nil
+}
+
+/// The strip that opens from the edge tab.
+final class StripWindow: STHostWindow {
+    var onDismiss: (() -> Void)?
+
+    func configure(items: [StripItem], anchor: CGRect) {
+        let controller = StripController()
+        controller.items = items
+        controller.anchor = anchor
+        controller.onDismiss = { [weak self] in self?.onDismiss?() }
+        rootViewController = controller
+        backgroundColor = .clear
+    }
+}
+
+final class StripController: UIViewController {
+    var items: [StripItem] = []
+    var anchor: CGRect = .zero
+    var onDismiss: (() -> Void)?
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-        blur.frame = view.bounds
-        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(blur)
+        view.backgroundColor = UIColor.black.withAlphaComponent(0.08)
+        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(dismissTapped)))
+        let swipe = UISwipeGestureRecognizer(target: self, action: #selector(dismissTapped))
+        swipe.direction = .right
+        view.addGestureRecognizer(swipe)
 
-        let grabber = UIView()
-        grabber.backgroundColor = Brand.accent
-        grabber.layer.cornerRadius = 1.5
-        grabber.translatesAutoresizingMaskIntoConstraints = false
+        let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        panel.layer.cornerRadius = 30
+        panel.layer.cornerCurve = .continuous
+        panel.clipsToBounds = true
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
 
-        let iconView = UIImageView(image: icon ?? UIImage(systemName: "rectangle.on.rectangle"))
-        iconView.contentMode = .scaleAspectFill
-        iconView.layer.cornerRadius = 5
-        iconView.clipsToBounds = true
-        iconView.tintColor = Brand.accent
-        iconView.translatesAutoresizingMaskIntoConstraints = false
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        for (index, item) in items.enumerated() { stack.addArrangedSubview(makeButton(item, tag: index)) }
+        panel.contentView.addSubview(stack)
 
-        let label = UILabel()
-        label.text = titleText
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = .label
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        let minimise = makeButton("arrow.down.right.and.arrow.up.left", label: "Minimise", action: #selector(minimiseTapped))
-        let close = makeButton("xmark", label: "Close", action: #selector(closeTapped))
-
-        [grabber, iconView, label, minimise, close].forEach { view.addSubview($0) }
+        let centre = panel.centerYAnchor.constraint(equalTo: view.topAnchor, constant: anchor.midY > 0 ? anchor.midY : 300)
+        centre.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            grabber.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
-            grabber.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            grabber.widthAnchor.constraint(equalToConstant: 28),
-            grabber.heightAnchor.constraint(equalToConstant: 3),
-            iconView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            iconView.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 2),
-            iconView.widthAnchor.constraint(equalToConstant: 18),
-            iconView.heightAnchor.constraint(equalToConstant: 18),
-            label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            label.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: minimise.leadingAnchor, constant: -8),
-            close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            close.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant: 32),
-            close.heightAnchor.constraint(equalToConstant: 28),
-            minimise.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -2),
-            minimise.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
-            minimise.widthAnchor.constraint(equalToConstant: 32),
-            minimise.heightAnchor.constraint(equalToConstant: 28),
+            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
+            panel.widthAnchor.constraint(equalToConstant: 64),
+            centre,
+            panel.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            panel.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: panel.contentView.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: panel.contentView.bottomAnchor, constant: -10),
+            stack.centerXAnchor.constraint(equalTo: panel.contentView.centerXAnchor),
         ])
-        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(focusTapped)))
     }
 
-    private func makeButton(_ symbol: String, label: String, action: Selector) -> UIButton {
+    private func makeButton(_ item: StripItem, tag: Int) -> UIButton {
         let button = UIButton(type: .system)
-        button.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)), for: .normal)
-        button.tintColor = .secondaryLabel
-        button.accessibilityLabel = label
+        button.tag = tag
+        if let image = item.image {
+            button.setImage(image.stageThumbnail(side: 40).withRenderingMode(.alwaysOriginal), for: .normal)
+        } else {
+            button.setImage(UIImage(systemName: item.symbol ?? "app", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)), for: .normal)
+            button.tintColor = Brand.accent
+        }
+        button.backgroundColor = .tertiarySystemFill
+        button.layer.cornerRadius = 12
+        button.alpha = item.dimmed ? 0.5 : 1
+        button.accessibilityLabel = item.label
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.addTarget(self, action: action, for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 44),
+            button.heightAnchor.constraint(equalToConstant: 44),
+        ])
+        button.addTarget(self, action: #selector(tapped(_:)), for: .touchUpInside)
+        if item.hold != nil {
+            let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
+            hold.minimumPressDuration = 0.45
+            button.addGestureRecognizer(hold)
+        }
         return button
     }
 
-    @objc private func minimiseTapped() { onMinimise?() }
-    @objc private func closeTapped() { onClose?() }
-    @objc private func focusTapped() { onFocus?() }
+    @objc private func dismissTapped() { onDismiss?() }
+
+    @objc private func tapped(_ button: UIButton) {
+        let item = items[button.tag]
+        if let question = item.confirm {
+            let alert = UIAlertController(title: question, message: nil, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Close all", style: .destructive) { [weak self] _ in
+                self?.onDismiss?()
+                item.tap()
+            })
+            present(alert, animated: true)
+            return
+        }
+        onDismiss?()
+        item.tap()
+    }
+
+    @objc private func held(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, let tag = recognizer.view?.tag, let hold = items[tag].hold else { return }
+        onDismiss?()
+        hold()
+    }
 }
 
-/// A minimised stage, parked in a corner. Tap to restore.
+/// A minimised card, parked in its corner. Tap to restore.
 final class CornerChipWindow: STHostWindow {
     var onTap: (() -> Void)?
 
@@ -140,7 +323,7 @@ final class ChipController: UIViewController {
         let card = UIView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.backgroundColor = Brand.chip
-        card.layer.cornerRadius = 18
+        card.layer.cornerRadius = 16
         card.layer.cornerCurve = .continuous
         card.layer.borderWidth = 2
         card.layer.borderColor = Brand.accent.cgColor
@@ -152,8 +335,9 @@ final class ChipController: UIViewController {
 
         let image = UIImageView(image: icon)
         image.translatesAutoresizingMaskIntoConstraints = false
-        image.contentMode = .scaleAspectFill
-        image.layer.cornerRadius = 10
+        image.contentMode = .scaleAspectFit
+        image.tintColor = .white
+        image.layer.cornerRadius = 9
         image.clipsToBounds = true
         image.isHidden = icon == nil
         card.addSubview(image)
@@ -174,7 +358,7 @@ final class ChipController: UIViewController {
             card.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -3),
             image.centerXAnchor.constraint(equalTo: card.centerXAnchor),
             image.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            image.widthAnchor.constraint(equalTo: card.widthAnchor, multiplier: 0.68),
+            image.widthAnchor.constraint(equalTo: card.widthAnchor, multiplier: 0.64),
             image.heightAnchor.constraint(equalTo: image.widthAnchor),
             initial.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             initial.trailingAnchor.constraint(equalTo: card.trailingAnchor),
@@ -187,47 +371,4 @@ final class ChipController: UIViewController {
     }
 
     @objc private func tapped() { onTap?() }
-}
-
-/// A built-in stage for trying layout, minimise and keyboard behaviour without importing an app.
-final class DemoStageWindow: STHostWindow {
-    func configure(number: Int) {
-        let controller = DemoStageViewController()
-        controller.number = number
-        rootViewController = controller
-        backgroundColor = .systemBackground
-    }
-}
-
-final class DemoStageViewController: UIViewController {
-    var number = 1
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        let title = UILabel()
-        title.text = "Demo stage \(number)"
-        title.font = .systemFont(ofSize: 20, weight: .bold)
-        let note = UILabel()
-        note.text = "Tap the box and type. This stage should sit just above the keyboard while any other stage slides off to the side."
-        note.numberOfLines = 0
-        note.font = .systemFont(ofSize: 13)
-        note.textColor = .secondaryLabel
-        let text = UITextView()
-        text.font = .systemFont(ofSize: 16)
-        text.backgroundColor = .secondarySystemBackground
-        text.layer.cornerRadius = 10
-        let stack = UIStackView(arrangedSubviews: [title, note, text])
-        stack.axis = .vertical
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
-            text.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-        ])
-    }
 }

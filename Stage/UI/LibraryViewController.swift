@@ -46,7 +46,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
         title.font = .systemFont(ofSize: 22, weight: .heavy)
         title.textColor = .white
         let body = UILabel()
-        body.text = "Import a decrypted .ipa, prepare it once with your certificate, then open it in a floating stage."
+        body.text = "Pull up from the bottom-right corner, or tap the tab on the right edge, to open a stage. Pick an app in it, or try the demo apps."
         body.numberOfLines = 0
         body.font = .systemFont(ofSize: 14)
         body.textColor = UIColor.white.withAlphaComponent(0.9)
@@ -75,7 +75,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
         switch Section(rawValue: section)! {
         case .signing: return 1
         case .apps: return max(GuestLibrary.shared.apps.count, 1)
-        case .stages: return StageManager.shared.stages.count
+        case .stages: return StageManager.shared.cards.count
         case .more: return 3
         }
     }
@@ -84,7 +84,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
         switch Section(rawValue: section)! {
         case .signing: return "Signing"
         case .apps: return "Apps"
-        case .stages: return StageManager.shared.stages.isEmpty ? nil : "Stages"
+        case .stages: return StageManager.shared.cards.isEmpty ? nil : "Stages"
         case .more: return "More"
         }
     }
@@ -125,12 +125,12 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
                 cell.imageView?.image = GuestLibrary.shared.icon(for: app)?.stageThumbnail(side: 40) ?? UIImage(systemName: "app")
             }
         case .stages:
-            let item = StageManager.shared.stages[indexPath.row]
+            let item = StageManager.shared.cards[indexPath.row]
             cell.textLabel?.text = item.title
             cell.detailTextLabel?.text = item.minimised ? "Minimised. Tap to restore." : "On screen"
             cell.imageView?.image = item.icon?.stageThumbnail(side: 32) ?? UIImage(systemName: "rectangle.on.rectangle")
         case .more:
-            let rows = [("rectangle.split.1x2", "Open a demo stage"), ("doc.text.magnifyingglass", "View log"), ("heart.text.square", "Acknowledgements")]
+            let rows = [("rectangle.split.1x2", "New stage"), ("doc.text.magnifyingglass", "View log"), ("heart.text.square", "Acknowledgements")]
             cell.imageView?.image = UIImage(systemName: rows[indexPath.row].0)
             cell.textLabel?.text = rows[indexPath.row].1
         }
@@ -154,10 +154,10 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
             let apps = GuestLibrary.shared.apps
             if apps.isEmpty { pick(.app) } else { appTapped(apps[indexPath.row], rect) }
         case .stages:
-            StageManager.shared.restore(StageManager.shared.stages[indexPath.row])
+            StageManager.shared.restore(StageManager.shared.cards[indexPath.row])
         case .more:
             switch indexPath.row {
-            case 0: StageManager.shared.openDemo()
+            case 0: StageManager.shared.newStage()
             case 1: navigationController?.pushViewController(TextViewController(title: "Log", text: StageLog.snapshot(), shareURL: StageLog.fileURL), animated: true)
             default: navigationController?.pushViewController(TextViewController(title: "Acknowledgements", text: Acknowledgements.text, shareURL: nil), animated: true)
             }

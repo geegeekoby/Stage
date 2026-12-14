@@ -1,19 +1,23 @@
 import UIKit
 
 /// Stage geometry, ported from Dynamic Stage (DSStageLayout.m and DSConstants.h).
-/// Pure numbers: no UIKit state lives here.
 enum StageLayout {
-    static let stageInset: CGFloat = 10             // kDSStageInset
-    static let stackSlotGap: CGFloat = 6            // kDSStackSlotGap
-    static let keyboardPresentHeight: CGFloat = 60  // kDSKeyboardPresentHeight
-    static let offscreenCardGap: CGFloat = 12       // kDSOffscreenCardGap
-    static let keyboardGap: CGFloat = 6
-    static let shellBarHeight: CGFloat = 34
-    static let cardRadius: CGFloat = 22
-    static let chipSize: CGFloat = 58
+    static let stageInset: CGFloat = 10              // kDSStageInset
+    static let keyboardPresentHeight: CGFloat = 60   // kDSKeyboardPresentHeight
+    static let offscreenCardGap: CGFloat = 12        // kDSOffscreenCardGap
+    static let keyboardGap: CGFloat = 10
+    static let dividerHeight: CGFloat = 16
+    static let displayCornerRadius: CGFloat = 55     // kDSFallbackDisplayCornerRadius
+    static var cardRadius: CGFloat { displayCornerRadius - stageInset } // concentric with the display
+    static let chipSize: CGFloat = 54
     static let minimumTypingHeight: CGFloat = 180
+    static let triggerWidth: CGFloat = 112           // kDSTriggerWidth
+    static let triggerHeight: CGFloat = 28           // kDSTriggerHeight
+    static let peekWidth: CGFloat = 160              // kDSPeekWidth
+    static let peekHeight: CGFloat = 135             // kDSPeekHeight
+    static let peekCornerRadius: CGFloat = 26        // kDSPeekCornerRadius
+    static let springDamping: CGFloat = 0.82         // kDSSpringDamping
 
-    /// DSStageStatusBarClearance
     static func statusBarClearance(_ screen: CGRect) -> CGFloat {
         let height = screen.height, width = screen.width
         if height >= 920 && width >= 420 { return 59 }
@@ -22,32 +26,39 @@ enum StageLayout {
         return 20
     }
 
-    /// DSStageHomeIndicatorClearance
     static func homeIndicatorClearance(_ screen: CGRect) -> CGFloat {
         screen.height >= 800 ? 34 : 0
     }
 
-    /// DSStageStackHalfScreenFrame: two stages as equal halves. Slot 1 = top, slot 0 = bottom.
-    static func stackHalfScreenFrame(_ screen: CGRect, slot: Int, gap: CGFloat, inset: CGFloat, topInset: CGFloat, bottomInset: CGFloat) -> CGRect {
-        let innerWidth = screen.width - inset * 2
-        let usable = screen.height - topInset - bottomInset - gap
-        let slotHeight = floor(usable * 0.5)
-        if slot == 1 { return CGRect(x: inset, y: topInset, width: innerWidth, height: slotHeight) }
-        return CGRect(x: inset, y: topInset + slotHeight + gap, width: innerWidth, height: slotHeight)
+    /// DSStageRestingFrame: one card on its own floats in its half (split line at kDSSplitRatio 0.5).
+    static func restingFrame(_ screen: CGRect, slot: StageSlot, topInset: CGFloat) -> CGRect {
+        let split = floor(screen.height * 0.5)
+        let width = screen.width - stageInset * 2
+        if slot == .bottom {
+            let y = split + stageInset
+            return CGRect(x: stageInset, y: y, width: width, height: screen.height - y - stageInset)
+        }
+        return CGRect(x: stageInset, y: topInset, width: width, height: split - stageInset - topInset)
     }
 
-    /// One stage on screen: everything between the status bar and the home indicator.
-    static func singleFrame(_ screen: CGRect, topInset: CGFloat, bottomInset: CGFloat) -> CGRect {
-        CGRect(x: stageInset, y: topInset, width: screen.width - stageInset * 2, height: screen.height - topInset - bottomInset)
+    /// Split screen: top card, resize bar, bottom card. ratio is the top card's share.
+    static func splitFrames(_ screen: CGRect, ratio: CGFloat, topInset: CGFloat) -> (top: CGRect, divider: CGRect, bottom: CGRect) {
+        let width = screen.width - stageInset * 2
+        let usable = screen.height - topInset - stageInset - dividerHeight
+        let topHeight = floor(usable * ratio)
+        let top = CGRect(x: stageInset, y: topInset, width: width, height: topHeight)
+        let divider = CGRect(x: stageInset, y: top.maxY, width: width, height: dividerHeight)
+        let bottom = CGRect(x: stageInset, y: divider.maxY, width: width, height: usable - topHeight)
+        return (top, divider, bottom)
     }
 
-    /// DSStageTypingFrame, reworked for stacked stages: the stage being typed in
-    /// sits directly above the keyboard and never rises past the status bar.
-    static func typingFrame(resting: CGRect, screen: CGRect, keyboardHeight: CGFloat, headroom: CGFloat) -> CGRect {
-        guard keyboardHeight >= keyboardPresentHeight else { return resting }
+    /// DSStageTypingFrame: the card being typed in sits just above the keyboard.
+    /// A card that's already clear of the keyboard stays put.
+    static func typingFrame(card: CGRect, screen: CGRect, keyboardHeight: CGFloat, headroom: CGFloat) -> CGRect {
+        guard keyboardHeight >= keyboardPresentHeight else { return card }
         let keyboardTop = screen.height - keyboardHeight
-        var frame = resting
-        frame.size.height = max(resting.height, minimumTypingHeight + shellBarHeight)
+        if card.maxY <= keyboardTop - keyboardGap { return card }
+        var frame = card
         frame.origin.y = keyboardTop - keyboardGap - frame.height
         if frame.minY < headroom {
             frame.origin.y = headroom
@@ -56,7 +67,7 @@ enum StageLayout {
         return frame
     }
 
-    /// Every stage that isn't being typed in slides off the side of the screen.
+    /// Every card that isn't being typed in slides off the side.
     static func offscreenFrame(resting: CGRect, screen: CGRect, toLeading: Bool) -> CGRect {
         var frame = resting
         frame.origin.x = toLeading ? -(resting.width + offscreenCardGap) : screen.width + offscreenCardGap

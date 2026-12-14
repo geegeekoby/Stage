@@ -11,9 +11,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         let window = HostMainWindow(windowScene: windowScene)
         window.tintColor = Brand.accent
-        window.rootViewController = UINavigationController(rootViewController: LibraryViewController())
+        window.rootViewController = StageNavigationController(rootViewController: LibraryViewController())
         window.makeKeyAndVisible()
         self.window = window
+        StageManager.shared.installHotCorner(on: window)
 
         IncomingFiles.receive(connectionOptions.urlContexts.map { $0.url })
     }
