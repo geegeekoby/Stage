@@ -7,6 +7,11 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
 
     private var purpose: Purpose = .app
     private var busy: String? { didSet { navigationItem.prompt = busy } }
+    private var importQueue: [URL] = []
+    private var importing = false
+    private var prepareQueue: [GuestApp] = []
+    private var preparing = false
+    private var askingPassword = false
 
     init() { super.init(style: .insetGrouped) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -210,22 +215,44 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
             showAlert("Certificate needed", "Import the .p12 you exported from Assign first, then prepare the app.")
             return
         }
+        askingPassword = false
+        queuePrepare(app)
+    }
+
+    private func queuePrepare(_ app: GuestApp) {
+        if !prepareQueue.contains(where: { $0.bundleID == app.bundleID }) { prepareQueue.append(app) }
+        runPrepares()
+    }
+
+    /// Prepares queued apps one at a time, showing real progress.
+    private func runPrepares() {
+        guard !preparing, !askingPassword, let app = prepareQueue.first else { return }
+        guard CertificateStore.shared.hasCertificate else {
+            prepareQueue.removeAll()
+            showAlert("Certificate needed", "Import the .p12 you exported from Assign first, then prepare your apps.")
+            return
+        }
+        askingPassword = CertificateStore.shared.sessionPassword == nil
         withPassword { password in
-            self.busy = "Preparing \(app.name)…"
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try GuestLibrary.shared.prepare(app, password: password)
-                    DispatchQueue.main.async {
-                        self.busy = nil
-                        self.showAlert("\(app.name) is ready", "Tap it to open it in a stage.")
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.busy = nil
-                        self.showError(error)
-                    }
+            self.askingPassword = false
+            guard !self.preparing else { return }
+            self.preparing = true
+            self.prepareQueue.removeAll { $0.bundleID == app.bundleID }
+            let more = self.prepareQueue.count
+            let suffix = more > 0 ? " (\(more) more queued)" : ""
+            self.busy = "Preparing \(app.name)…\(suffix)"
+            GuestLibrary.shared.prepareInBackground(app, password: password, progress: { fraction, step in
+                self.busy = "Preparing \(app.name): \(Int(fraction * 100))%, \(step)\(suffix)"
+            }, completion: { error in
+                self.preparing = false
+                self.busy = nil
+                if let error = error {
+                    self.showError(error)
+                } else if self.prepareQueue.isEmpty {
+                    self.showAlert("\(app.name) is ready", "Tap it to open it in a stage, or pick it from a stage's picker.")
                 }
-            }
+                self.runPrepares()
+            })
         }
     }
 
@@ -248,13 +275,12 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
         self.purpose = purpose
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
         picker.delegate = self
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = purpose == .app
         presentSafely(picker)
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let url = urls.first else { return }
-        handle(file: url, purpose: purpose)
+        for url in urls { handle(file: url, purpose: purpose) }
     }
 
     private func handle(file url: URL, purpose: Purpose?) {
@@ -269,25 +295,36 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
     }
 
     private func importApp(_ url: URL) {
-        busy = "Importing \(url.lastPathComponent)…"
+        importQueue.append(url)
+        runImports()
+    }
+
+    /// Imports queued IPAs one at a time (each unzips straight to disk), then queues them for preparing.
+    private func runImports() {
+        guard !importing, !importQueue.isEmpty else { return }
+        importing = true
+        let url = importQueue.removeFirst()
+        let more = importQueue.count
+        busy = "Importing \(url.lastPathComponent)…" + (more > 0 ? " (\(more) more)" : "")
         DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let app = try GuestLibrary.shared.importIPA(from: url)
-                DispatchQueue.main.async {
-                    self.busy = nil
+            let result = Result { try GuestLibrary.shared.importIPA(from: url) }
+            DispatchQueue.main.async {
+                self.importing = false
+                self.busy = nil
+                switch result {
+                case .success(let app):
                     if !app.supported {
-                        self.showAlert("Imported, with a catch", "\(app.name) uses SwiftUI's App lifecycle, which this first version of Stage can't start yet.")
+                        self.showAlert("Imported, with a catch", "\(app.name) uses SwiftUI's App lifecycle, which this version of Stage can't start yet.")
                     } else if CertificateStore.shared.hasCertificate {
-                        self.prepare(app)
-                    } else {
+                        self.queuePrepare(app)
+                    } else if self.importQueue.isEmpty {
                         self.showAlert("\(app.name) imported", "Next, import your certificate (.p12 from Assign) so Stage can prepare it.")
                     }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.busy = nil
+                case .failure(let error):
+                    StageLog.durable("Import of \(url.lastPathComponent) failed: \(error.localizedDescription)")
                     self.showError(error)
                 }
+                self.runImports()
             }
         }
     }

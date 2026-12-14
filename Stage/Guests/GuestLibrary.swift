@@ -42,7 +42,9 @@ final class GuestLibrary {
         try fileManager.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: work) }
 
+        StageLog.durable("Import: unzipping \(url.lastPathComponent) to disk")
         try fileManager.unzipItem(at: url, to: work)
+        StageLog.durable("Import: unzipped \(url.lastPathComponent)")
         let payload = work.appendingPathComponent("Payload", isDirectory: true)
         guard let appName = (try? fileManager.contentsOfDirectory(atPath: payload.path))?.first(where: { $0.hasSuffix(".app") }) else {
             throw StageError("That file doesn't contain an app (no Payload/*.app inside).")
@@ -68,6 +70,7 @@ final class GuestLibrary {
         try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
         try fileManager.moveItem(at: appURL, to: destination.appendingPathComponent(appName, isDirectory: true))
         try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.appendingPathComponent(appName).appendingPathComponent(executable).path)
+        GuestLibrary.removeUnstageable(in: destination.appendingPathComponent(appName, isDirectory: true))
 
         let app = GuestApp(bundleID: bundleID,
                            name: name,
@@ -84,9 +87,45 @@ final class GuestLibrary {
         return app
     }
 
+    /// Extensions, watch apps and App Clips can't run inside a stage, and they'd only slow signing down.
+    static func removeUnstageable(in bundle: URL) {
+        let fileManager = FileManager.default
+        for leftover in ["PlugIns", "Extensions", "Watch", "WatchKitSupport", "WatchKitSupport2", "com.apple.WatchPlaceholder", "AppClips", "SC_Info", "_CodeSignature"] {
+            let url = bundle.appendingPathComponent(leftover)
+            if fileManager.fileExists(atPath: url.path) {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Runs prepare on its own thread with a 32 MB stack (GCD threads only get
+    /// 512 KB, and zsign recurses through big bundles). Progress and completion
+    /// arrive on the main thread.
+    func prepareInBackground(_ app: GuestApp, password: String, progress: @escaping (Double, String) -> Void, completion: @escaping (Error?) -> Void) {
+        let thread = Thread {
+            STCrashGuard.enableAltStackOnCurrentThread()
+            var failure: Error?
+            do {
+                try self.prepare(app, password: password) { fraction, step in
+                    DispatchQueue.main.async { progress(fraction, step) }
+                }
+            } catch {
+                failure = error
+                StageLog.durable("Prepare \(app.bundleID) failed: \(error.localizedDescription)")
+            }
+            STCrashGuard.setStep("idle")
+            DispatchQueue.main.async { completion(failure) }
+        }
+        thread.name = "Stage prepare"
+        thread.stackSize = 32 << 20
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
     /// Patches the executable and re-signs the whole app with the user's certificate
-    /// and Stage's own provisioning profile. Runs off the main thread.
-    func prepare(_ app: GuestApp, password: String) throws {
+    /// and Stage's own provisioning profile. Call it off the main thread.
+    func prepare(_ app: GuestApp, password: String, progress: @escaping (Double, String) -> Void = { _, _ in }) throws {
+        StageLog.durable("Prepare \(app.bundleID) \(app.version): start")
         guard CertificateStore.shared.hasCertificate else {
             throw StageError("Import your signing certificate (.p12 from Assign) first.")
         }
@@ -98,30 +137,54 @@ final class GuestLibrary {
               let executable = info["CFBundleExecutable"] as? String else {
             throw StageError("The app's Info.plist is missing.")
         }
-        let fileManager = FileManager.default
-        // Extensions and watch apps can't run inside a stage, and they'd only slow signing down.
-        for leftover in ["PlugIns", "Extensions", "Watch", "WatchKitSupport", "WatchKitSupport2", "com.apple.WatchPlaceholder", "SC_Info"] {
-            try? fileManager.removeItem(at: bundle.appendingPathComponent(leftover))
-        }
-        let executablePath = bundle.appendingPathComponent(executable).path
-        try STMachO.patch(path: executablePath)
-        try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executablePath)
-        StageLog.write("Patched \(app.bundleID); signing")
+        progress(0.02, "removing extensions")
+        StageLog.durable("Prepare \(app.bundleID): removing extensions and watch apps")
+        GuestLibrary.removeUnstageable(in: bundle)
+        StageLog.durable("Prepare \(app.bundleID): removed extensions")
 
+        let executablePath = bundle.appendingPathComponent(executable).path
+        progress(0.05, "patching")
+        StageLog.durable("Prepare \(app.bundleID): patching \(executable) in place")
+        try STMachO.patch(path: executablePath)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executablePath)
+        StageLog.durable("Prepare \(app.bundleID): patched")
+
+        // Count what zsign will sign, so its own log lines can drive real progress.
+        var total = 1
+        if let walker = FileManager.default.enumerator(at: bundle, includingPropertiesForKeys: nil) {
+            for case let url as URL in walker {
+                let ext = url.pathExtension
+                if ext == "framework" || ext == "dylib" || ext == "appex" || ext == "bundle" && FileManager.default.fileExists(atPath: url.appendingPathComponent("_CodeSignature").path) { total += 1 }
+            }
+        }
+        StageLog.durable("Prepare \(app.bundleID): signing \(total) items with zsign")
+        progress(0.1, "signing")
+
+        let capture = ZsignOutputCapture { line in
+            StageLog.durable("zsign: \(line)")
+        } onItem: { done in
+            progress(min(0.1 + 0.88 * Double(done) / Double(total), 0.98), "signing \(min(done, total))/\(total)")
+        }
+        capture.start()
+        // zsign calls its completion block unconditionally, so it must never be nil
+        // (a nil block is a NULL call and crashes Stage). That was 0.1.3's crash.
         let signed = Zsign.sign(appPath: bundle.path,
                                 provisionPath: profile.path,
                                 p12Path: CertificateStore.shared.p12URL.path,
                                 p12Password: password,
                                 entitlementsPath: "",
-                                removeProvision: false)
+                                removeProvision: false,
+                                completion: { _ in })
+        capture.stop()
+        StageLog.durable("Prepare \(app.bundleID): zsign returned \(signed)")
         guard signed else {
-            StageLog.write("Signing \(app.bundleID) failed")
-            throw StageError("Signing failed. Make sure this is the certificate Assign used to install Stage, and that the password is right.")
+            throw StageError("Signing failed. Make sure this is the certificate Assign used to install Stage, and that the password is right. Details are in View log.")
         }
         update { apps in
             if let index = apps.firstIndex(where: { $0.bundleID == app.bundleID }) { apps[index].prepared = true }
         }
-        StageLog.write("Prepared \(app.bundleID)")
+        progress(1, "done")
+        StageLog.durable("Prepared \(app.bundleID)")
     }
 
     func remove(_ app: GuestApp) {
@@ -171,5 +234,79 @@ final class GuestLibrary {
         lock.unlock()
         if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: indexURL, options: .atomic) }
         DispatchQueue.main.async { NotificationCenter.default.post(name: GuestLibrary.didChange, object: nil) }
+    }
+}
+
+/// Sends zsign's printf output (stdout and stderr) to Stage's log line by line,
+/// while signing runs, and counts the bundles and files it signs.
+final class ZsignOutputCapture {
+    private let onLine: (String) -> Void
+    private let onItem: (Int) -> Void
+    private let pipe = Pipe()
+    private var savedOut: Int32 = -1
+    private var savedErr: Int32 = -1
+    private var partial = ""
+    private var items = 0
+    private let lock = NSLock()
+
+    init(onLine: @escaping (String) -> Void, onItem: @escaping (Int) -> Void) {
+        self.onLine = onLine
+        self.onItem = onItem
+    }
+
+    func start() {
+        fflush(stdout)
+        fflush(stderr)
+        savedOut = dup(STDOUT_FILENO)
+        savedErr = dup(STDERR_FILENO)
+        let writer = pipe.fileHandleForWriting.fileDescriptor
+        guard savedOut >= 0, savedErr >= 0, dup2(writer, STDOUT_FILENO) >= 0, dup2(writer, STDERR_FILENO) >= 0 else {
+            restore()
+            return
+        }
+        setvbuf(stdout, nil, _IOLBF, 0)
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            self?.consume(handle.availableData)
+        }
+    }
+
+    func stop() {
+        restore()
+        try? pipe.fileHandleForWriting.close()
+        Thread.sleep(forTimeInterval: 0.2)
+        pipe.fileHandleForReading.readabilityHandler = nil
+        lock.lock()
+        let rest = partial
+        partial = ""
+        lock.unlock()
+        if !rest.isEmpty { onLine(rest) }
+    }
+
+    private func restore() {
+        fflush(stdout)
+        fflush(stderr)
+        if savedOut >= 0 { dup2(savedOut, STDOUT_FILENO); close(savedOut); savedOut = -1 }
+        if savedErr >= 0 { dup2(savedErr, STDERR_FILENO); close(savedErr); savedErr = -1 }
+    }
+
+    private func consume(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        partial += String(decoding: data, as: UTF8.self)
+        var lines: [String] = []
+        while let range = partial.range(of: "\n") {
+            lines.append(String(partial[..<range.lowerBound]))
+            partial.removeSubrange(..<range.upperBound)
+        }
+        lock.unlock()
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            onLine(line)
+            if line.contains(">>> SignFolder") || line.contains(">>> SignFile") {
+                items += 1
+                onItem(items)
+            }
+        }
     }
 }

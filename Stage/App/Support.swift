@@ -62,6 +62,25 @@ enum StageLog {
         queue.sync { append(message, date: date) }
     }
 
+    /// Writes the line and fsyncs it before returning, and records it as the
+    /// current step for the crash guard, so a crash shows exactly where it stopped.
+    static func durable(_ message: String) {
+        let date = Date()
+        STCrashGuard.setStep(message)
+        queue.sync {
+            let line = "\(formatter.string(from: date)) \(message)\n"
+            lines.append(line)
+            if lines.count > 400 { lines.removeFirst(lines.count - 400) }
+            let fd = open(fileURL.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+            guard fd >= 0 else { return }
+            line.utf8CString.withUnsafeBufferPointer { buffer in
+                _ = Darwin.write(fd, buffer.baseAddress, max(buffer.count - 1, 0))
+            }
+            fsync(fd)
+            close(fd)
+        }
+    }
+
     static func snapshot() -> String {
         queue.sync { lines.joined() }
     }

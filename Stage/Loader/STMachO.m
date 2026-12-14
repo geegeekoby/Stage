@@ -1,3 +1,7 @@
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #import "STMachO.h"
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
@@ -181,18 +185,36 @@ static BOOL STPatchSlice(uint8_t *slice, size_t size, uint16_t tag, NSString **f
 }
 
 + (BOOL)patchExecutableAtPath:(NSString *)path error:(NSError **)error {
-    NSMutableData *data = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
-    if (!data) return NO;
-    NSString *failure = nil;
-    uint16_t tag = (uint16_t)(path.hash & 0xffff);
-    BOOL ok = STVisitArm64Slices((uint8_t *)data.mutableBytes, data.length, ^BOOL(uint8_t *slice, size_t size, NSString **sliceFailure) {
-        return STPatchSlice(slice, size, tag, sliceFailure);
-    }, &failure);
-    if (!ok) {
-        if (error) *error = STMachOError(failure ?: @"Couldn't patch the app.");
+    // Patched in place through a shared memory map, so even a huge executable
+    // never has to be copied into RAM.
+    int fd = open(path.fileSystemRepresentation, O_RDWR);
+    if (fd < 0) {
+        if (error) *error = STMachOError(@"Couldn't open the app's executable.");
         return NO;
     }
-    return [data writeToFile:path options:NSDataWritingAtomic error:error];
+    struct stat info;
+    if (fstat(fd, &info) != 0 || info.st_size <= 0) {
+        close(fd);
+        if (error) *error = STMachOError(@"Couldn't read the app's executable.");
+        return NO;
+    }
+    size_t size = (size_t)info.st_size;
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        if (error) *error = STMachOError(@"Couldn't map the app's executable.");
+        return NO;
+    }
+    NSString *failure = nil;
+    uint16_t tag = (uint16_t)(path.hash & 0xffff);
+    BOOL ok = STVisitArm64Slices((uint8_t *)map, size, ^BOOL(uint8_t *slice, size_t sliceSize, NSString **sliceFailure) {
+        return STPatchSlice(slice, sliceSize, tag, sliceFailure);
+    }, &failure);
+    msync(map, size, MS_SYNC);
+    munmap(map, size);
+    close(fd);
+    if (!ok && error) *error = STMachOError(failure ?: @"Couldn't patch the app.");
+    return ok;
 }
 
 @end
