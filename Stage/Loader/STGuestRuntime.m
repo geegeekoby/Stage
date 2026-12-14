@@ -118,6 +118,12 @@ static NSString *STGuestDirectory(STGuest *guest, NSSearchPathDirectory director
 #pragma mark - Objective-C hooks
 
 static IMP oMainBundle, oStandardDefaults, oAppDelegate, oSceneDelegate;
+static IMP oDeferEdges;
+
+static UIRectEdge st_deferEdges(id self, SEL _cmd) {
+    UIRectEdge edges = oDeferEdges ? ((UIRectEdge (*)(id, SEL))oDeferEdges)(self, _cmd) : UIRectEdgeNone;
+    return edges | UIRectEdgeBottom;
+}
 static IMP oURLsForDirectory, oURLForDirectory, oGroupContainer, oMakeKeyAndVisible, oSetHidden;
 
 static id st_mainBundle(id self, SEL _cmd) {
@@ -396,6 +402,9 @@ static uint64_t STEntryOffset(const struct mach_header_64 *header) {
     oGroupContainer = STHook([NSFileManager class], @selector(containerURLForSecurityApplicationGroupIdentifier:), (IMP)st_groupContainer);
     oMakeKeyAndVisible = STHook([UIWindow class], @selector(makeKeyAndVisible), (IMP)st_makeKeyAndVisible);
     oSetHidden = STHook([UIWindow class], @selector(setHidden:), (IMP)st_setHidden);
+    // The bottom edge belongs to Stage (swipe up to go home), so every view
+    // controller, guest ones included, asks iOS to wait before taking it as the home gesture.
+    oDeferEdges = STHook([UIViewController class], @selector(preferredScreenEdgesDeferringSystemGestures), (IMP)st_deferEdges);
     STLog(@"Runtime hooks installed");
 }
 

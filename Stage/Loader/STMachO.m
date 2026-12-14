@@ -123,6 +123,9 @@ static BOOL STPatchSlice(uint8_t *slice, size_t size, uint16_t tag, NSString **f
 
     header->filetype = MH_DYLIB;
     header->flags |= MH_NO_REEXPORTED_DYLIBS;
+    // A dylib must not carry MH_PIE. LiveContainer clears it in the same step;
+    // leaving it set makes iOS refuse the library with "code signature invalid".
+    header->flags &= ~MH_PIE;
 
     if (pageZero && textAddress >= 0x4000) {
         pageZero->vmaddr = textAddress - 0x4000;

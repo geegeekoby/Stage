@@ -15,6 +15,7 @@ struct GuestApp: Codable, Hashable {
 /// (executable patched into a loadable library and re-signed with the user's
 /// certificate) so they can run inside a stage.
 final class GuestLibrary {
+    static let needsReprepare = Notification.Name("StageGuestNeedsReprepare")
     static let shared = GuestLibrary()
     static let didChange = Notification.Name("StageGuestLibraryDidChange")
 
@@ -146,6 +147,8 @@ final class GuestLibrary {
         progress(0.05, "patching")
         StageLog.durable("Prepare \(app.bundleID): patching \(executable) in place")
         try STMachO.patch(path: executablePath)
+        let cleared = STCodeSign.clearPIE(inBundleAtPath: bundle.path)
+        if !cleared.isEmpty { StageLog.durable("Prepare \(app.bundleID): cleared MH_PIE on \(cleared.joined(separator: ", "))") }
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executablePath)
         StageLog.durable("Prepare \(app.bundleID): patched")
 
@@ -177,6 +180,18 @@ final class GuestLibrary {
                                 completion: { _ in })
         capture.stop()
         StageLog.durable("Prepare \(app.bundleID): zsign returned \(signed)")
+        // LiveContainer #1794: iOS rejects a signature whose LC_CODE_SIGNATURE
+        // doesn't reach the end of the file. Changing that command changes signed
+        // bytes, so repair first and sign once more.
+        if signed, STCodeSign.repairBinary(atPath: executablePath).contains(where: { $0.hasPrefix("extended") }) {
+            StageLog.durable("Prepare \(app.bundleID): LC_CODE_SIGNATURE didn't reach the end of the file; fixed it and signing again")
+            capture.start()
+            signed = Zsign.sign(appPath: bundle.path, provisionPath: profile.path, p12Path: CertificateStore.shared.p12URL.path,
+                                p12Password: password, entitlementsPath: "", removeProvision: false, completion: { _ in })
+            capture.stop()
+            StageLog.durable("Prepare \(app.bundleID): second zsign returned \(signed)")
+        }
+        GuestLibrary.logSignatureDiagnosis(for: app, password: password)
         guard signed else {
             throw StageError("Signing failed. Make sure this is the certificate Assign used to install Stage, and that the password is right. Details are in View log.")
         }
@@ -185,6 +200,51 @@ final class GuestLibrary {
         }
         progress(1, "done")
         StageLog.durable("Prepared \(app.bundleID)")
+    }
+
+    /// Writes what Stage can tell about its own signature, the imported certificate
+    /// and the guest's signature, so a failed load can be explained from the log.
+    @discardableResult
+    static func logSignatureDiagnosis(for app: GuestApp?, password: String?) -> String? {
+        let own = Bundle.main.executablePath.flatMap { STCodeSign.inspectBinary(atPath: $0) } ?? [:]
+        let ownSHA = own["leafSHA1"] as? String
+        StageLog.durable("Signature check: Stage itself: cert \(ownSHA ?? "none") \(own["leafName"] as? String ?? "") team \(own["teamID"] as? String ?? "?") cms \(own["cms"] ?? "?")")
+        var p12SHA: String?
+        if let password = password, CertificateStore.shared.hasCertificate, let p12 = STCodeSign.inspectP12(atPath: CertificateStore.shared.p12URL.path, password: password) {
+            p12SHA = p12["sha1"] as? String
+            StageLog.durable("Signature check: imported .p12: cert \(p12SHA ?? "none") \(p12["name"] as? String ?? "")")
+        } else {
+            StageLog.durable("Signature check: imported .p12: not unlocked this session, can't compare")
+        }
+        var problem: String?
+        if let ownSHA = ownSHA, let p12SHA = p12SHA, ownSHA != p12SHA {
+            problem = "Stage itself is signed with \(own["leafName"] as? String ?? "another certificate"), but the certificate imported into Stage is \(CertificateStore.shared.summary ?? "a different one"). iOS only lets Stage load apps signed with the same certificate it was installed with."
+            StageLog.durable("Signature check: MISMATCH between Stage's certificate and the imported .p12")
+        } else if ownSHA != nil && p12SHA != nil {
+            StageLog.durable("Signature check: Stage and the imported .p12 use the same certificate")
+        }
+        if let app = app {
+            let bundle = GuestLibrary.shared.bundleURL(app)
+            let executable = ((NSDictionary(contentsOf: bundle.appendingPathComponent("Info.plist")) as? [String: Any])?["CFBundleExecutable"] as? String) ?? ""
+            let guest = STCodeSign.inspectBinary(atPath: bundle.appendingPathComponent(executable).path) ?? [:]
+            let guestSHA = guest["leafSHA1"] as? String
+            StageLog.durable("Signature check: \(app.bundleID): filetype \(guest["filetype"] ?? "?") flags \(guest["flags"] ?? "?") pie \(guest["pie"] ?? "?") signature \(guest["signatureOffset"] ?? "?")+\(guest["signatureSize"] ?? "?") end \(guest["signatureEnd"] ?? "?") slice end \(guest["sliceEnd"] ?? "?") cms \(guest["cms"] ?? "?") cert \(guestSHA ?? "none") team \(guest["teamID"] as? String ?? "?") id \(guest["identifier"] as? String ?? "?")")
+            if let ownSHA = ownSHA, let guestSHA = guestSHA, ownSHA != guestSHA {
+                problem = problem ?? "\(app.name) is signed with a different certificate from Stage itself. Prepare it again with the certificate Stage was installed with."
+                StageLog.durable("Signature check: MISMATCH between Stage's certificate and \(app.bundleID)")
+            }
+            if (guest["cms"] as? Bool) == false {
+                problem = problem ?? "\(app.name)'s signature has no certificate attached, so signing didn't finish properly. Prepare it again."
+            }
+        }
+        return problem
+    }
+
+    /// True if this prepared guest was made by an older Stage that left MH_PIE on.
+    func needsRepair(_ app: GuestApp) -> Bool {
+        let bundle = bundleURL(app)
+        let executable = ((NSDictionary(contentsOf: bundle.appendingPathComponent("Info.plist")) as? [String: Any])?["CFBundleExecutable"] as? String) ?? ""
+        return (STCodeSign.inspectBinary(atPath: bundle.appendingPathComponent(executable).path)?["pie"] as? Bool) == true
     }
 
     func remove(_ app: GuestApp) {

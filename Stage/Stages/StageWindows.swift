@@ -83,10 +83,53 @@ class GestureWindow: STHostWindow {
 /// The grabber at the top of a card. It sits above the card's content, so a drag
 /// that starts on it belongs to the card.
 final class GrabberWindow: GestureWindow {
+    /// The drawn pill: 40x5, 8pt below the window's top.
+    static let pill = CGRect(x: 0, y: 8, width: 40, height: 5)
+
     func configure() {
         setUpCanvas()
         addPan()
         addPill(width: 40, height: 5, top: 8, color: UIColor.systemGray.withAlphaComponent(0.85))
+    }
+
+    /// Only the drawn pill plus padding takes touches; the rest passes through to the card.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let pill = CGRect(x: bounds.midX - Self.pill.width / 2, y: Self.pill.minY, width: Self.pill.width, height: Self.pill.height)
+        guard pill.insetBy(dx: -22, dy: -8).contains(point) else { return nil }
+        return super.hitTest(point, with: event)
+    }
+}
+
+/// A transparent strip over the bottom screen edge. A swipe up from here is
+/// Stage's "go home": it puts the staged apps away. Stage's gesture wins over the guest's.
+final class HomeEdgeWindow: GestureWindow {
+    func configure() {
+        setUpCanvas()
+        addPan()
+        isUserInteractionEnabled = true
+    }
+}
+
+/// The rim of a card: a band at least 44pt wide around its edges that drags the
+/// card. Touches in the middle pass straight through to the app inside.
+final class RimWindow: GestureWindow {
+    static let band: CGFloat = 44
+    /// Gaps left for the grabber pill (top middle) and the corner grip (bottom right).
+    var grabberGap: CGFloat = 96
+    var cornerGap: CGFloat = 44
+
+    func configure() {
+        setUpCanvas()
+        addPan()
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let band = Self.band
+        let onRim = point.x < band || point.x > bounds.width - band || point.y < band || point.y > bounds.height - band
+        guard onRim else { return nil }
+        if point.y < band && abs(point.x - bounds.midX) < grabberGap / 2 { return nil }
+        if point.y > bounds.height - cornerGap && point.x > bounds.width - cornerGap { return nil }
+        return super.hitTest(point, with: event)
     }
 }
 

@@ -27,6 +27,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
         center.addObserver(self, selector: #selector(reload), name: GuestLibrary.didChange, object: nil)
         center.addObserver(self, selector: #selector(reload), name: StageManager.didChange, object: nil)
         center.addObserver(self, selector: #selector(drainIncoming), name: IncomingFiles.notification, object: nil)
+        center.addObserver(self, selector: #selector(reprepare(_:)), name: GuestLibrary.needsReprepare, object: nil)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -210,6 +211,11 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
         }
     }
 
+    @objc private func reprepare(_ notification: Notification) {
+        guard let app = notification.object as? GuestApp else { return }
+        queuePrepare(app)
+    }
+
     private func prepare(_ app: GuestApp) {
         guard CertificateStore.shared.hasCertificate else {
             showAlert("Certificate needed", "Import the .p12 you exported from Assign first, then prepare the app.")
@@ -248,6 +254,9 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
                 self.busy = nil
                 if let error = error {
                     self.showError(error)
+                } else if let pending = StageManager.shared.pendingReload, pending.0.bundleID == app.bundleID {
+                    StageManager.shared.pendingReload = nil
+                    StageManager.shared.load(.guest(app), into: pending.1)
                 } else if self.prepareQueue.isEmpty {
                     self.showAlert("\(app.name) is ready", "Tap it to open it in a stage, or pick it from a stage's picker.")
                 }

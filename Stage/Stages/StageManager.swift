@@ -31,6 +31,7 @@ final class StageCard {
     let picker: PickerWindow
     let grabber: GrabberWindow
     let corner: CornerHandleWindow
+    let rim: RimWindow
     var demoWindows: [DemoKind: UIWindow] = [:]
     var guestWindows: [UIWindow] = []
     var chip: CornerChipWindow?
@@ -38,11 +39,12 @@ final class StageCard {
     var lastFocus = Date()
     var frame: CGRect = .zero
 
-    init(slot: StageSlot, picker: PickerWindow, grabber: GrabberWindow, corner: CornerHandleWindow) {
+    init(slot: StageSlot, picker: PickerWindow, grabber: GrabberWindow, corner: CornerHandleWindow, rim: RimWindow) {
         self.slot = slot
         self.picker = picker
         self.grabber = grabber
         self.corner = corner
+        self.rim = rim
     }
 
     var contentWindows: [UIWindow] {
@@ -52,7 +54,7 @@ final class StageCard {
         case .guest: return guestWindows
         }
     }
-    var allWindows: [UIWindow] { contentWindows + [grabber, corner] }
+    var allWindows: [UIWindow] { contentWindows + [rim, grabber, corner] }
 }
 
 /// Dynamic Stage's card model inside one app:
@@ -77,10 +79,13 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
     private var edgeTab: EdgeTabWindow?
     private var strip: StripWindow?
     private var peek: PeekWindow?
+    private var homeEdge: HomeEdgeWindow?
+    private var homeStart: CGPoint = .zero
     private var dragStart: CGPoint = .zero
     private var dragOrigin: CGRect = .zero
     private var cornerMode = 0
     private var hotCornerStart: CGPoint = .zero
+    var pendingReload: (GuestApp, StageCard)?
 
     private var screen: CGRect { scene?.coordinateSpace.bounds ?? UIScreen.main.bounds }
 
@@ -107,6 +112,36 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
         tab.frame = CGRect(x: screen.width - 22, y: screen.height * 0.36, width: 22, height: 96)
         tab.isHidden = false
         edgeTab = tab
+
+        let home = HomeEdgeWindow(windowScene: scene)
+        home.configure()
+        home.windowLevel = level(390)
+        home.onPan = { [weak self] recognizer in self?.homePan(recognizer) }
+        home.isHidden = false
+        homeEdge = home
+        placeHomeEdge()
+    }
+
+    private func placeHomeEdge() {
+        // Leave the bottom-right corner to the pull-up-for-a-new-stage gesture.
+        let height = max(StageLayout.homeIndicatorClearance(screen), 24)
+        homeEdge?.frame = CGRect(x: 0, y: screen.height - height, width: screen.width - StageLayout.triggerWidth, height: height)
+    }
+
+    /// Swipe up from the bottom edge: put every visible stage away, showing Stage's home screen.
+    private func homePan(_ recognizer: UIPanGestureRecognizer) {
+        let point = screenPoint(recognizer)
+        if recognizer.state == .began { homeStart = point; return }
+        guard recognizer.state == .ended else { return }
+        let dy = point.y - homeStart.y
+        let velocity = recognizer.velocity(in: nil).y
+        guard dy < -24 || velocity < -400 else { return }
+        let visible = cards.filter { !$0.minimised }
+        guard !visible.isEmpty else { return }
+        StageLog.write("Home swipe: putting \(visible.count) stage(s) away")
+        for card in visible { minimise(card, relayout: false) }
+        layout(animated: true)
+        notify()
     }
 
     func installHotCorner(on window: UIWindow) {
@@ -138,7 +173,10 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
         grabber.configure()
         let corner = CornerHandleWindow(windowScene: scene)
         corner.configure()
-        let card = StageCard(slot: slot, picker: picker, grabber: grabber, corner: corner)
+        let rim = RimWindow(windowScene: scene)
+        rim.configure()
+        let card = StageCard(slot: slot, picker: picker, grabber: grabber, corner: corner, rim: rim)
+        rim.onPan = { [weak self, weak card] recognizer in if let card = card { self?.grabberPan(recognizer, card) } }
         picker.configure(onPick: { [weak self, weak card] choice in
             if let card = card { self?.load(choice, into: card) }
         }, onClose: { [weak self, weak card] in
@@ -153,6 +191,7 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
         card.frame = startFrame
         grabber.isHidden = false
         corner.isHidden = false
+        rim.isHidden = false
         cards.append(card)
         layout(animated: true)
         notify()
@@ -195,6 +234,18 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
             }
             var windows = parkedGuests.removeValue(forKey: app.bundleID) ?? []
             if windows.isEmpty {
+                if GuestLibrary.shared.needsRepair(app) {
+                    StageLog.durable("\(app.bundleID) was prepared by an older Stage (MH_PIE still set); preparing it again first")
+                    pendingReload = (app, card)
+                    NotificationCenter.default.post(name: GuestLibrary.needsReprepare, object: app)
+                    card.picker.showError("\(app.name) was prepared by an older Stage and needs preparing again. Stage is doing that now.")
+                    return
+                }
+                if let problem = GuestLibrary.logSignatureDiagnosis(for: app, password: CertificateStore.shared.sessionPassword) {
+                    StageLog.durable("Not loading \(app.bundleID): \(problem)")
+                    card.picker.showError(problem + " Fix: install Stage again from Assign using the certificate you exported, then import that same .p12 into Stage and prepare \(app.name) again.")
+                    return
+                }
                 do {
                     windows = try STGuestRuntime.shared.launch(GuestLibrary.shared.runtimeGuest(for: app))
                 } catch {
@@ -633,6 +684,7 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
         } else {
             for card in visible { frames[card.id] = StageLayout.restingFrame(bounds, slot: card.slot, topInset: top) }
         }
+        placeHomeEdge()
         if keyboardHeight >= StageLayout.keyboardPresentHeight, let typing = visible.first(where: { $0 === typingCard }), let typed = frames[typing.id] {
             for card in visible {
                 guard let frame = frames[card.id] else { continue }
@@ -678,6 +730,7 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
         for window in card.contentWindows { window.frame = frame }
         card.grabber.frame = CGRect(x: frame.midX - 70, y: frame.minY, width: 140, height: 26)
         card.corner.frame = CGRect(x: frame.maxX - 44, y: frame.maxY - 44, width: 44, height: 44)
+        card.rim.frame = frame
     }
 
     private func level(_ offset: CGFloat) -> UIWindow.Level {
@@ -689,6 +742,7 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
         for (index, card) in ordered.enumerated() {
             let base = 10 + CGFloat(index) * 4
             for window in card.contentWindows { window.windowLevel = level(base) }
+            card.rim.windowLevel = level(base + 0.5)
             card.grabber.windowLevel = level(base + 1)
             card.corner.windowLevel = level(base + 1)
         }
