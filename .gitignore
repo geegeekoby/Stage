@@ -1,0 +1,6 @@
+Stage.xcodeproj/
+build/
+out/
+*.log
+.DS_Store
+DerivedData/

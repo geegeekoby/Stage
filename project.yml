@@ -1,0 +1,42 @@
+name: Stage
+options:
+  bundleIdPrefix: com.geegeekoby
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+packages:
+  Zsign:
+    path: Zsign
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    from: "0.9.19"
+targets:
+  Stage:
+    type: application
+    platform: iOS
+    sources:
+      - path: Stage
+    settings:
+      base:
+        PRODUCT_NAME: Stage
+        PRODUCT_BUNDLE_IDENTIFIER: com.geegeekoby.stage
+        INFOPLIST_FILE: Stage/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: Stage/Stage-Bridging-Header.h
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CLANG_ENABLE_OBJC_ARC: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        ARCHS: arm64
+    dependencies:
+      - package: Zsign
+        product: Zsign
+      - package: ZIPFoundation
+    scheme: {}
