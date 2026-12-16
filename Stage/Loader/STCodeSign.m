@@ -1,5 +1,6 @@
 #import "STCodeSign.h"
 #import <Security/Security.h>
+#import <Security/CMSDecoder.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
