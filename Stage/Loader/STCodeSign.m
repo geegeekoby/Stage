@@ -1,6 +1,5 @@
 #import "STCodeSign.h"
 #import <Security/Security.h>
-#import <Security/CMSDecoder.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
@@ -14,6 +13,14 @@
 #define ST_CSMAGIC_EMBEDDED_SIGNATURE 0xfade0cc0
 #define ST_CSSLOT_CODEDIRECTORY 0
 #define ST_CSSLOT_SIGNATURESLOT 0x10000
+
+// The iOS SDK's Security framework does not ship CMSDecoder.h. The calls below
+// are the same ones that header declares.
+typedef struct CMSDecoder *CMSDecoderRef;
+extern OSStatus CMSDecoderCreate(CMSDecoderRef *cmsDecoderOut);
+extern OSStatus CMSDecoderUpdateMessage(CMSDecoderRef cmsDecoder, const void *msgBytes, size_t msgBytesLen);
+extern OSStatus CMSDecoderFinalizeMessage(CMSDecoderRef cmsDecoder);
+extern OSStatus CMSDecoderCopyAllCerts(CMSDecoderRef cmsDecoder, CFArrayRef *certsOut);
 
 typedef struct { uint32_t magic, length, count; } STSuperBlob;
 typedef struct { uint32_t type, offset; } STBlobIndex;
