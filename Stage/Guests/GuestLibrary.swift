@@ -171,7 +171,7 @@ final class GuestLibrary {
         capture.start()
         // zsign calls its completion block unconditionally, so it must never be nil
         // (a nil block is a NULL call and crashes Stage). That was 0.1.3's crash.
-        let signed = Zsign.sign(appPath: bundle.path,
+        var signed = Zsign.sign(appPath: bundle.path,
                                 provisionPath: profile.path,
                                 p12Path: CertificateStore.shared.p12URL.path,
                                 p12Password: password,

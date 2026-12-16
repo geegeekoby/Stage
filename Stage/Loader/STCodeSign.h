@@ -22,7 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Clears MH_PIE on every dylib converted from an executable inside an app bundle
 /// (main executable, frameworks, dylibs). Returns the paths it changed.
-+ (NSArray<NSString *> *)clearPIEInBundleAtPath:(NSString *)bundlePath;
++ (NSArray<NSString *> *)clearPIEInBundleAtPath:(NSString *)bundlePath
+    NS_SWIFT_NAME(clearPIE(inBundleAtPath:));
 
 @end
 
