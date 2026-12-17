@@ -6,6 +6,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) BOOL encrypted;
 @property (nonatomic) BOOL alreadyPatched;
 @property (nonatomic) BOOL importsUIApplicationMain;
+/// The executable calls SwiftUI's App.main() (an @main SwiftUI App struct).
+@property (nonatomic) BOOL importsSwiftUIAppMain;
 @end
 
 /// Reads and rewrites a guest app's main executable so it can be loaded

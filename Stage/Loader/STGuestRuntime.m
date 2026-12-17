@@ -32,7 +32,6 @@
     size_t _prefixShortLength;
 }
 @property (nonatomic, readwrite) BOOL launched;
-@property (nonatomic, readwrite, nullable) id appDelegate;
 @property (nonatomic, readwrite, nullable) id sceneDelegate;
 @property (nonatomic, strong) NSMutableArray<UIWindow *> *mutableWindows;
 - (BOOL)ownsPath:(const char *)path;
@@ -242,10 +241,29 @@ static jmp_buf gLaunchJump;
 static volatile sig_atomic_t gCapturing;
 static volatile BOOL gCaptured;
 static NSString *gCapturedDelegateName;
+static volatile BOOL gCapturedSwiftUI;
+static const void *gCapturedAppMetadata;
+static const void *gCapturedAppWitness;
+
+// static SwiftUI.App.main() ($s7SwiftUI3AppPAAE4mainyyFZ). A guest's @main App
+// struct calls it from main(); Swift passes the App type's metadata and its App
+// witness table as the first two arguments (x0, x1). Rebound only inside guest
+// images, so it's only ever reached from a guest's main() while Stage captures.
+static void st_SwiftUIAppMain(const void *metadata, const void *witnessTable) {
+    if (gCapturing) {
+        gCapturedAppMetadata = metadata;
+        gCapturedAppWitness = witnessTable;
+        gCapturedSwiftUI = YES;
+        gCaptured = YES;
+        longjmp(gLaunchJump, 1);
+    }
+    STLog(@"A guest called SwiftUI's App.main() outside of launch; ignoring it");
+}
 
 static int st_UIApplicationMain(int argc, char **argv, NSString *principalClassName, NSString *delegateClassName) {
     if (gCapturing) {
         gCapturedDelegateName = [delegateClassName copy];
+        gCapturedSwiftUI = NO;
         gCaptured = YES;
         longjmp(gLaunchJump, 1);
     }
@@ -267,6 +285,9 @@ static BOOL STRunGuestEntry(STEntryPoint entry, const char *executablePath) {
     apple[0] = appleString;
     apple[1] = NULL;
     gCaptured = NO;
+    gCapturedSwiftUI = NO;
+    gCapturedAppMetadata = NULL;
+    gCapturedAppWitness = NULL;
     gCapturing = 1;
     if (setjmp(gLaunchJump) == 0) {
         entry(1, argv, envp, apple);
@@ -283,6 +304,7 @@ static void STRebindGuestImages(STGuest *guest) {
         {"NSTemporaryDirectory", (void *)st_NSTemporaryDirectory, NULL},
         {"NSSearchPathForDirectoriesInDomains", (void *)st_NSSearchPath, NULL},
         {"UIApplicationMain", (void *)st_UIApplicationMain, NULL},
+        {"$s7SwiftUI3AppPAAE4mainyyFZ", (void *)st_SwiftUIAppMain, NULL},
     };
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -328,7 +350,11 @@ static uint64_t STEntryOffset(const struct mach_header_64 *header) {
         _dataPath = [dataPath copy];
         _bundle = [NSBundle bundleWithPath:real];
         _bundleIdentifier = [(_bundle.bundleIdentifier ?: real.lastPathComponent) copy];
-        _defaults = [[NSUserDefaults alloc] initWithSuiteName:[@"stage.guest." stringByAppendingString:_bundleIdentifier]];
+        // One defaults suite per data container, so two imported copies of the same
+        // app never share settings. (A container named after the bundle ID, as all
+        // older imports are, keeps its old suite name.)
+        NSString *container = dataPath.lastPathComponent.length ? dataPath.lastPathComponent : _bundleIdentifier;
+        _defaults = [[NSUserDefaults alloc] initWithSuiteName:[@"stage.guest." stringByAppendingString:container]];
         _mutableWindows = [NSMutableArray array];
         NSString *withSlash = [real stringByAppendingString:@"/"];
         _prefixReal = strdup(withSlash.fileSystemRepresentation);
@@ -466,8 +492,12 @@ static uint64_t STEntryOffset(const struct mach_header_64 *header) {
 
     NSSet<UIWindow *> *before = [NSSet setWithArray:scene.windows];
     if (!STRunGuestEntry(entry, executable)) {
-        if (error) *error = STError(@"The app's main() finished without starting UIKit. Apps built on SwiftUI's App lifecycle aren't supported yet.");
+        STLog(@"%@: main() returned without calling UIApplicationMain or SwiftUI's App.main()", guest.bundleIdentifier);
+        if (error) *error = STError(@"The app's main() finished without starting UIKit or SwiftUI, so Stage had nothing to show. Details are in View log.");
         return nil;
+    }
+    if (gCapturedSwiftUI) {
+        return [self startSwiftUIGuest:guest scene:scene before:before error:error];
     }
     STLog(@"%@ reached UIApplicationMain (delegate %@)", guest.bundleIdentifier, gCapturedDelegateName ?: @"none");
 
@@ -547,6 +577,33 @@ static uint64_t STEntryOffset(const struct mach_header_64 *header) {
     }
     guest.launched = YES;
     STLog(@"%@ is running with %lu window(s)", guest.bundleIdentifier, (unsigned long)guest.windows.count);
+    return guest.windows;
+}
+
+- (nullable NSArray<UIWindow *> *)startSwiftUIGuest:(STGuest *)guest scene:(UIWindowScene *)scene before:(NSSet<UIWindow *> *)before error:(NSError **)error {
+    STLog(@"%@ reached SwiftUI's App.main() (SwiftUI App lifecycle)", guest.bundleIdentifier);
+    STSwiftUIAppStarter starter = self.swiftUIAppStarter;
+    const void *metadata = gCapturedAppMetadata;
+    const void *witness = gCapturedAppWitness;
+    if (!starter || !metadata || !witness) {
+        STLog(@"%@: SwiftUI starter %@, metadata %p, witness table %p", guest.bundleIdentifier, starter ? @"set" : @"missing", metadata, witness);
+        if (error) *error = STError(@"Stage couldn't start this SwiftUI app (its App type wasn't captured). Details are in View log.");
+        return nil;
+    }
+    NSMutableString *failure = [NSMutableString string];
+    NSArray<UIWindow *> *windows = starter(guest, metadata, witness, scene, failure);
+    if (windows.count == 0) {
+        NSString *reason = failure.length ? [failure copy] : @"it didn't create a window";
+        STLog(@"%@: starting the SwiftUI app failed: %@", guest.bundleIdentifier, reason);
+        if (error) *error = STError([NSString stringWithFormat:@"Stage couldn't start this SwiftUI app: %@ Details are in View log.", reason]);
+        return nil;
+    }
+    for (UIWindow *window in windows) [guest addWindow:window];
+    for (UIWindow *window in scene.windows) {
+        if (![before containsObject:window] && !STIsSystemWindow(window)) [guest addWindow:window];
+    }
+    guest.launched = YES;
+    STLog(@"%@ (SwiftUI) is running with %lu window(s)", guest.bundleIdentifier, (unsigned long)guest.windows.count);
     return guest.windows;
 }
 

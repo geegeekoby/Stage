@@ -184,6 +184,8 @@ static BOOL STPatchSlice(uint8_t *slice, size_t size, uint16_t tag, NSString **f
     info.alreadyPatched = patched;
     static const char needle[] = "_UIApplicationMain";
     info.importsUIApplicationMain = memmem(bytes, data.length, needle, sizeof(needle)) != NULL;
+    static const char swiftUINeedle[] = "_$s7SwiftUI3AppPAAE4mainyyFZ";
+    info.importsSwiftUIAppMain = memmem(bytes, data.length, swiftUINeedle, sizeof(swiftUINeedle)) != NULL;
     return info;
 }
 

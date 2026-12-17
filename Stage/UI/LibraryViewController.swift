@@ -146,7 +146,6 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
 
     private func status(for app: GuestApp) -> String {
         let version = app.version.isEmpty ? "" : "\(app.version) · "
-        if !app.supported { return version + "Not supported yet (SwiftUI app lifecycle)" }
         return version + (app.prepared ? "Ready. Tap to open." : "Needs preparing")
     }
 
@@ -173,7 +172,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
     // MARK: Actions
 
     private func appTapped(_ app: GuestApp, _ rect: CGRect) {
-        let sheet = UIAlertController(title: app.name, message: app.bundleID, preferredStyle: .actionSheet)
+        let sheet = UIAlertController(title: app.name, message: app.id == app.bundleID ? app.bundleID : "\(app.bundleID) (separate copy with its own data)", preferredStyle: .actionSheet)
         if app.prepared && app.supported {
             sheet.addAction(UIAlertAction(title: "Open in a stage", style: .default) { _ in self.open(app) })
         }
@@ -226,7 +225,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
     }
 
     private func queuePrepare(_ app: GuestApp) {
-        if !prepareQueue.contains(where: { $0.bundleID == app.bundleID }) { prepareQueue.append(app) }
+        if !prepareQueue.contains(where: { $0.id == app.id }) { prepareQueue.append(app) }
         runPrepares()
     }
 
@@ -243,7 +242,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
             self.askingPassword = false
             guard !self.preparing else { return }
             self.preparing = true
-            self.prepareQueue.removeAll { $0.bundleID == app.bundleID }
+            self.prepareQueue.removeAll { $0.id == app.id }
             let more = self.prepareQueue.count
             let suffix = more > 0 ? " (\(more) more queued)" : ""
             self.busy = "Preparing \(app.name)…\(suffix)"
@@ -254,7 +253,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
                 self.busy = nil
                 if let error = error {
                     self.showError(error)
-                } else if let pending = StageManager.shared.pendingReload, pending.0.bundleID == app.bundleID {
+                } else if let pending = StageManager.shared.pendingReload, pending.0.id == app.id {
                     StageManager.shared.pendingReload = nil
                     StageManager.shared.load(.guest(app), into: pending.1)
                 } else if self.prepareQueue.isEmpty {
@@ -322,9 +321,7 @@ final class LibraryViewController: UITableViewController, UIDocumentPickerDelega
                 self.busy = nil
                 switch result {
                 case .success(let app):
-                    if !app.supported {
-                        self.showAlert("Imported, with a catch", "\(app.name) uses SwiftUI's App lifecycle, which this version of Stage can't start yet.")
-                    } else if CertificateStore.shared.hasCertificate {
+                    if CertificateStore.shared.hasCertificate {
                         self.queuePrepare(app)
                     } else if self.importQueue.isEmpty {
                         self.showAlert("\(app.name) imported", "Next, import your certificate (.p12 from Assign) so Stage can prepare it.")

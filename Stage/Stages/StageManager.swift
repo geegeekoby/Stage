@@ -199,7 +199,7 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
     }
 
     func open(app: GuestApp) throws {
-        if let existing = cards.first(where: { $0.content == .guest(app.bundleID) }) {
+        if let existing = cards.first(where: { $0.content == .guest(app.id) }) {
             restore(existing)
             return
         }
@@ -228,12 +228,17 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
             card.demoWindows[kind] = window
             switchContent(of: card, to: .demo(kind), windows: [window], title: kind.title, icon: UIImage(systemName: kind.symbol))
         case .guest(let app):
-            if let other = cards.first(where: { $0 !== card && $0.content == .guest(app.bundleID) }) {
+            if let other = cards.first(where: { $0 !== card && $0.content == .guest(app.id) }) {
                 restore(other)
                 return
             }
-            var windows = parkedGuests.removeValue(forKey: app.bundleID) ?? []
+            var windows = parkedGuests.removeValue(forKey: app.id) ?? []
             if windows.isEmpty {
+                if let running = GuestLibrary.shared.runningCopy(of: app) {
+                    StageLog.write("Not loading \(app.id): another copy (\(running.id)) of \(app.bundleID) is already running")
+                    card.picker.showError("\(running.name) is another copy of this app and it's already running. iOS only lets Stage load one copy of the same app at a time, so close Stage fully and reopen it to switch copies. Different apps can run side by side.")
+                    return
+                }
                 if GuestLibrary.shared.needsRepair(app) {
                     StageLog.durable("\(app.bundleID) was prepared by an older Stage (MH_PIE still set); preparing it again first")
                     pendingReload = (app, card)
@@ -261,7 +266,7 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
             let old = card.contentWindows
             card.guestWindows = windows
             hide(old.filter { !windows.contains($0) })
-            switchContent(of: card, to: .guest(app.bundleID), windows: windows, title: app.name, icon: GuestLibrary.shared.icon(for: app))
+            switchContent(of: card, to: .guest(app.id), windows: windows, title: app.name, icon: GuestLibrary.shared.icon(for: app))
         }
     }
 
@@ -328,15 +333,16 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
     }
 
     private func adopt(_ window: UIWindow, for guest: STGuest) {
-        if let card = cards.first(where: { $0.content == .guest(guest.bundleIdentifier) }) {
+        let guestID = GuestLibrary.shared.appID(for: guest) ?? guest.bundleIdentifier
+        if let card = cards.first(where: { $0.content == .guest(guestID) }) {
             guard !card.guestWindows.contains(window) else { return }
             card.guestWindows.append(window)
             prepare(window)
             if card.minimised { window.isHidden = true }
             layout(animated: false)
-        } else if var parked = parkedGuests[guest.bundleIdentifier] {
+        } else if var parked = parkedGuests[guestID] {
             parked.append(window)
-            parkedGuests[guest.bundleIdentifier] = parked
+            parkedGuests[guestID] = parked
             window.isHidden = true
         }
     }
@@ -583,8 +589,9 @@ final class StageManager: NSObject, UIGestureRecognizerDelegate {
                 (DemoKind.notes.title, nil, DemoKind.notes.symbol, .demo(.notes)),
                 (DemoKind.chat.title, nil, DemoKind.chat.symbol, .demo(.chat)),
             ]
-            if let app = GuestLibrary.shared.apps.first(where: { $0.prepared && $0.supported }) {
-                choices.append((app.name, GuestLibrary.shared.icon(for: app), GuestLibrary.shared.icon(for: app) == nil ? "app" : nil, .guest(app)))
+            for app in GuestLibrary.shared.apps where app.prepared && app.supported {
+                let icon = GuestLibrary.shared.icon(for: app)
+                choices.append((app.name, icon, icon == nil ? "app" : nil, .guest(app)))
             }
             for choice in choices {
                 items.append(StripItem(symbol: choice.2, image: choice.1, label: choice.0, tap: { [weak self] in

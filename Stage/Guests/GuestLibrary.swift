@@ -3,12 +3,35 @@ import ZIPFoundation
 import Zsign
 
 struct GuestApp: Codable, Hashable {
+    /// Unique per import. Older imports (one per bundle ID) use their bundle ID;
+    /// another copy of an app already imported gets "<bundle ID>~2", "~3" and so on.
+    /// Names the app's folder and its own data container.
+    var id: String
     var bundleID: String
     var name: String
     var version: String
     var folder: String
     var prepared: Bool
     var supported: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, bundleID, name, version, folder, prepared, supported
+    }
+}
+
+extension GuestApp {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bundleID = try container.decode(String.self, forKey: .bundleID)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? bundleID
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? bundleID
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        folder = try container.decode(String.self, forKey: .folder)
+        prepared = try container.decodeIfPresent(Bool.self, forKey: .prepared) ?? false
+        // Every app gets a start attempt now (UIKit or SwiftUI App lifecycle);
+        // a real failure is reported when it's opened.
+        supported = true
+    }
 }
 
 /// Imported apps: unzipped into Stage's private storage, then "prepared"
@@ -33,7 +56,36 @@ final class GuestLibrary {
     }
 
     func bundleURL(_ app: GuestApp) -> URL { Paths.guests.appendingPathComponent(app.folder, isDirectory: true) }
-    func dataURL(_ app: GuestApp) -> URL { Paths.guestData.appendingPathComponent(app.bundleID, isDirectory: true) }
+    func dataURL(_ app: GuestApp) -> URL { Paths.guestData.appendingPathComponent(app.id, isDirectory: true) }
+
+    /// A new id for another import of bundleID: never one already in the library
+    /// or on disk, so an import can't overwrite an existing guest or its data.
+    private func newID(for bundleID: String) -> String {
+        lock.lock()
+        let taken = Set(apps.map { $0.id })
+        lock.unlock()
+        let fileManager = FileManager.default
+        func free(_ id: String) -> Bool {
+            !taken.contains(id)
+                && !fileManager.fileExists(atPath: Paths.guests.appendingPathComponent(id).path)
+                && !fileManager.fileExists(atPath: Paths.guestData.appendingPathComponent(id).path)
+        }
+        if free(bundleID) { return bundleID }
+        var number = 2
+        while !free("\(bundleID)~\(number)") { number += 1 }
+        return "\(bundleID)~\(number)"
+    }
+
+    /// The library id of a runtime guest.
+    func appID(for guest: STGuest) -> String? {
+        runtimeGuests.first(where: { $0.value === guest })?.key
+    }
+
+    /// Another imported copy of the same app that's already running. iOS can only
+    /// load one copy of an executable per launch of Stage.
+    func runningCopy(of app: GuestApp) -> GuestApp? {
+        apps.first { $0.id != app.id && $0.bundleID == app.bundleID && runtimeGuests[$0.id]?.launched == true }
+    }
 
     func importIPA(from url: URL) throws -> GuestApp {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -57,34 +109,35 @@ final class GuestLibrary {
             throw StageError("The app's Info.plist is missing or damaged.")
         }
         let name = info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? bundleID
-        if runtimeGuests[bundleID]?.launched == true {
-            throw StageError("\(name) is running in a stage. Close Stage fully, reopen it, then import again.")
-        }
         let executableURL = appURL.appendingPathComponent(executable)
         let machInfo = try STMachO.inspect(path: executableURL.path)
         if machInfo.encrypted {
             throw StageError("\(name) is still encrypted (straight from the App Store). Import a decrypted IPA instead.")
         }
 
-        let destination = Paths.guests.appendingPathComponent(bundleID, isDirectory: true)
-        try? fileManager.removeItem(at: destination)
+        // Each import gets its own folder and data container; an existing guest is never replaced.
+        let id = newID(for: bundleID)
+        let copies = apps.filter { $0.bundleID == bundleID }.count
+        let destination = Paths.guests.appendingPathComponent(id, isDirectory: true)
         try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
         try fileManager.moveItem(at: appURL, to: destination.appendingPathComponent(appName, isDirectory: true))
         try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.appendingPathComponent(appName).appendingPathComponent(executable).path)
         GuestLibrary.removeUnstageable(in: destination.appendingPathComponent(appName, isDirectory: true))
 
-        let app = GuestApp(bundleID: bundleID,
-                           name: name,
+        let app = GuestApp(id: id,
+                           bundleID: bundleID,
+                           name: copies > 0 ? "\(name) (\(copies + 1))" : name,
                            version: info["CFBundleShortVersionString"] as? String ?? "",
-                           folder: "\(bundleID)/\(appName)",
+                           folder: "\(id)/\(appName)",
                            prepared: false,
-                           supported: machInfo.importsUIApplicationMain)
+                           supported: true)
         update { apps in
-            apps.removeAll { $0.bundleID == bundleID }
+            apps.removeAll { $0.id == id }
             apps.append(app)
         }
-        icons[bundleID] = nil
-        StageLog.write("Imported \(bundleID) \(app.version) (UIApplicationMain: \(machInfo.importsUIApplicationMain))")
+        icons[id] = nil
+        let lifecycle = machInfo.importsSwiftUIAppMain ? "SwiftUI App" : (machInfo.importsUIApplicationMain ? "UIKit" : "unknown")
+        StageLog.write("Imported \(bundleID) \(app.version) as \(id) (lifecycle: \(lifecycle), UIApplicationMain: \(machInfo.importsUIApplicationMain), SwiftUI App.main: \(machInfo.importsSwiftUIAppMain))")
         return app
     }
 
@@ -196,7 +249,7 @@ final class GuestLibrary {
             throw StageError("Signing failed. Make sure this is the certificate Assign used to install Stage, and that the password is right. Details are in View log.")
         }
         update { apps in
-            if let index = apps.firstIndex(where: { $0.bundleID == app.bundleID }) { apps[index].prepared = true }
+            if let index = apps.firstIndex(where: { $0.id == app.id }) { apps[index].prepared = true }
         }
         progress(1, "done")
         StageLog.durable("Prepared \(app.bundleID)")
@@ -248,21 +301,21 @@ final class GuestLibrary {
     }
 
     func remove(_ app: GuestApp) {
-        try? FileManager.default.removeItem(at: Paths.guests.appendingPathComponent(app.bundleID, isDirectory: true))
+        try? FileManager.default.removeItem(at: Paths.guests.appendingPathComponent(app.id, isDirectory: true))
         try? FileManager.default.removeItem(at: dataURL(app))
-        icons[app.bundleID] = nil
-        update { apps in apps.removeAll { $0.bundleID == app.bundleID } }
+        icons[app.id] = nil
+        update { apps in apps.removeAll { $0.id == app.id } }
     }
 
     func runtimeGuest(for app: GuestApp) -> STGuest {
-        if let guest = runtimeGuests[app.bundleID] { return guest }
+        if let guest = runtimeGuests[app.id] { return guest }
         let guest = STGuest(bundlePath: bundleURL(app).path, dataPath: dataURL(app).path)
-        runtimeGuests[app.bundleID] = guest
+        runtimeGuests[app.id] = guest
         return guest
     }
 
     func icon(for app: GuestApp) -> UIImage? {
-        if let cached = icons[app.bundleID] { return cached }
+        if let cached = icons[app.id] { return cached }
         let url = bundleURL(app)
         guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Info.plist")) as? [String: Any] else { return nil }
         let bundle = Bundle(url: url)
@@ -274,12 +327,12 @@ final class GuestLibrary {
         if let files = info["CFBundleIconFiles"] as? [String] { names.append(contentsOf: files.reversed()) }
         for name in names {
             if let bundle = bundle, let image = UIImage(named: name, in: bundle, compatibleWith: nil) {
-                icons[app.bundleID] = image
+                icons[app.id] = image
                 return image
             }
             for suffix in ["@3x.png", "@2x.png", ".png"] {
                 if let image = UIImage(contentsOfFile: url.appendingPathComponent(name + suffix).path) {
-                    icons[app.bundleID] = image
+                    icons[app.id] = image
                     return image
                 }
             }

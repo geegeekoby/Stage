@@ -7,6 +7,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         STGuestRuntime.shared.logHandler = { line in StageLog.write(line) }
         STGuestRuntime.shared.install(hostScene: windowScene, options: connectionOptions)
+        SwiftUIGuestHost.install()
         StageManager.shared.attach(scene: windowScene)
 
         let window = HostMainWindow(windowScene: windowScene)

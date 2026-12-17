@@ -16,12 +16,19 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSString *bundleIdentifier;
 @property (nonatomic, readonly) NSUserDefaults *defaults;
 @property (nonatomic, readonly) BOOL launched;
-@property (nonatomic, readonly, nullable) id appDelegate;
+@property (nonatomic, nullable) id appDelegate;
 @property (nonatomic, readonly, nullable) id sceneDelegate;
 @property (nonatomic, readonly) NSArray<UIWindow *> *windows;
 @end
 
+/// Starts a guest built on SwiftUI's App lifecycle. appMetadata and appWitnessTable are the
+/// guest's @main App type and its App conformance, captured when its main() called App.main().
+/// Returns the guest's windows, or nil after appending a reason to failure.
+typedef NSArray<UIWindow *> * _Nullable (^STSwiftUIAppStarter)(STGuest *guest, const void *appMetadata, const void *appWitnessTable, UIWindowScene *scene, NSMutableString *failure);
+
 @interface STGuestRuntime : NSObject
+/// Set by the Swift side (SwiftUIGuestHost) at startup.
+@property (nonatomic, copy, nullable) STSwiftUIAppStarter swiftUIAppStarter;
 @property (class, nonatomic, readonly) STGuestRuntime *shared;
 @property (nonatomic, copy, nullable) void (^logHandler)(NSString *line);
 /// Called (on the main queue) when a running guest shows a new window later on.
